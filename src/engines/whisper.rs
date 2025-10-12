@@ -1,18 +1,15 @@
 //! Whisper speech recognition engine implementation.
 //!
 //! This module provides a Whisper-based transcription engine that uses
-//! OpenAI's Whisper model for speech-to-text conversion. Whisper models
-//! are provided as single GGML format files.
+//! OpenAI's Whisper model for speech-to-text conversion.
 //!
-//! # Model Format
+//! Automatic backend selection for best performance:
+//! - Apple Silicon: CoreML encoder on ANE together with Metal for ggml ops such as the decoder
+//! - Intel Macs with a Metal GPU: Metal
+//! - Fallback: CPU
 //!
-//! Whisper expects a single model file in GGML format, typically with names like:
-//! - `whisper-tiny.bin`
-//! - `whisper-base.bin`
-//! - `whisper-small.bin`
-//! - `whisper-medium.bin`
-//! - `whisper-large.bin`
-//! - Quantized variants like `whisper-medium-q4_1.bin`
+//! Build requirements for the Apple Silicon fast path:
+//! - whisper-rs compiled with features: ["coreml", "metal"]
 //!
 //! # Examples
 //!
@@ -93,32 +90,72 @@
 //! println!("Transcription: {}", result.text);
 //! # Ok::<(), Box<dyn std::error::Error>>(())
 //! ```
+//! Runtime rule on Apple Silicon when both are compiled in:
+//! - Simply enable GPU in WhisperContextParameters. CoreML will accelerate the encoder on ANE,
+//!   and ggml ops such as the decoder will use Metal on the GPU.
 
 use crate::{TranscriptionEngine, TranscriptionResult, TranscriptionSegment};
 use std::path::{Path, PathBuf};
 use whisper_rs::{FullParams, SamplingStrategy, WhisperContext, WhisperContextParameters};
 
+#[cfg(target_os = "macos")]
+fn is_apple_silicon() -> bool {
+    use std::process::Command;
+
+    // Primary source: hw.optional.arm64
+    if let Ok(out) = Command::new("sysctl").arg("-n").arg("hw.optional.arm64").output() {
+        if String::from_utf8_lossy(&out.stdout).trim() == "1" {
+            return true;
+        } else {
+            return false;
+        }
+    }
+
+    // Fallback: uname -m
+    if let Ok(out) = Command::new("uname").arg("-m").output() {
+        return String::from_utf8_lossy(&out.stdout).trim() == "arm64";
+    }
+
+    log::warn!("Failed to detect CPU architecture. Assuming Intel.");
+    false
+}
+
+#[cfg(target_os = "macos")]
+fn has_metal_gpu() -> bool {
+    use std::process::Command;
+
+    // Try to query Metal support. If this fails, assume Metal exists on modern macOS.
+    match Command::new("system_profiler").arg("SPDisplaysDataType").output() {
+        Ok(out) => {
+            let s = String::from_utf8_lossy(&out.stdout);
+            s.contains("Metal") || s.contains("Metal: Supported")
+        }
+        Err(_) => {
+            log::warn!("Could not run system_profiler. Assuming Metal available.");
+            true
+        }
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn is_apple_silicon() -> bool { false }
+#[cfg(not(target_os = "macos"))]
+fn has_metal_gpu() -> bool { false }
+
 /// Parameters for configuring Whisper model loading.
-///
-/// By default, CoreML acceleration is enabled on macOS for optimal performance.
 #[derive(Debug, Clone)]
 pub struct WhisperModelParams {
+    /// Enable GPU backends when available.
     pub use_gpu: bool,
+    /// GPU device index when applicable.
     pub gpu_device: i32,
+    /// Flash attention toggle. Only enable if your build and backend support it reliably.
     pub flash_attn: bool,
 }
 
 impl WhisperModelParams {
     pub fn new() -> Self {
         Self::default()
-    }
-
-    pub fn with_flash_attention() -> Self {
-        Self {
-            use_gpu: true,
-            gpu_device: 0,
-            flash_attn: true,
-        }
     }
 
     pub fn gpu_device(mut self, device: i32) -> Self {
@@ -142,7 +179,7 @@ impl Default for WhisperModelParams {
         Self {
             use_gpu: true,
             gpu_device: 0,
-            flash_attn: false,
+            flash_attn: true,
         }
     }
 }
@@ -184,15 +221,7 @@ impl Default for WhisperInferenceParams {
     }
 }
 
-/// Whisper speech recognition engine.
-///
-/// This engine uses OpenAI's Whisper model for speech-to-text transcription.
-/// It supports various Whisper model sizes and quantization levels.
-///
-/// **CoreML acceleration is enabled by default on macOS** for optimal performance.
-///
-/// # Model Requirements
-///
+/// Whisper speech recognition engine using OpenAI's Whisper model.
 pub struct WhisperEngine {
     loaded_model_path: Option<PathBuf>,
     state: Option<whisper_rs::WhisperState>,
@@ -231,15 +260,55 @@ impl TranscriptionEngine for WhisperEngine {
         params: Self::ModelParams,
     ) -> Result<(), Box<dyn std::error::Error>> {
         let mut context_params = WhisperContextParameters::new();
-        context_params.use_gpu(params.use_gpu);
+
+        // Default device index
         context_params.gpu_device(params.gpu_device);
-        context_params.flash_attn(params.flash_attn);
 
-        let context = WhisperContext::new_with_params(
-            model_path.to_str().unwrap(),
-            context_params,
-        )?;
+        // Backend selection policy:
+        // - On Apple Silicon, if GPU is enabled and both CoreML and Metal were compiled in,
+        //   whisper.cpp will use CoreML for the encoder on ANE and Metal for ggml ops such as the decoder.
+        // - On Intel macOS with a Metal-capable GPU, enable GPU to use Metal.
+        // - Otherwise, fall back to CPU.
+        #[cfg(target_os = "macos")]
+        {
+            if params.use_gpu {
+                if is_apple_silicon() {
+                    context_params.use_gpu(true);
+                    context_params.flash_attn(params.flash_attn);  
+                    log::info!(
+                        "Apple Silicon: enabling hybrid mode (CoreML encoder + Metal decoder). Flash attention: {}",
+                        params.flash_attn
+                    );
+                } else if has_metal_gpu() {
+                    context_params.use_gpu(true);
+                    // Safer to keep flash attention off on generic Metal, unless you have tested it.
+                    context_params.flash_attn(false);
+                    log::info!("Intel macOS: using Metal.");
+                } else {
+                    context_params.use_gpu(false);
+                    context_params.flash_attn(false);
+                    log::warn!("No Metal GPU detected. Using CPU.");
+                }
+            } else {
+                context_params.use_gpu(false);
+                context_params.flash_attn(false);
+                log::info!("GPU disabled by configuration. Using CPU.");
+            }
+        }
 
+        #[cfg(not(target_os = "macos"))]
+        {
+            // Non macOS targets typically use CPU in whisper-rs today.
+            context_params.use_gpu(false);
+            context_params.flash_attn(false);
+            log::info!("Non macOS target. Using CPU.");
+        }
+
+        let model_path_str = model_path
+            .to_str()
+            .ok_or("Model path contains non UTF-8 characters")?;
+
+        let context = WhisperContext::new_with_params(model_path_str, context_params)?;
         let state = context.create_state()?;
 
         self.context = Some(context);
@@ -266,10 +335,19 @@ impl TranscriptionEngine for WhisperEngine {
 
         let whisper_params = params.unwrap_or_default();
 
+        // Pick a good number of CPU threads to overlap host work with GPU/ANE work when applicable.
+        let n_threads: i32 = std::thread::available_parallelism()
+            .map(|n| n.get() as i32)
+            .unwrap_or(4)
+            .max(1);
+
         let mut full_params = FullParams::new(SamplingStrategy::BeamSearch {
             beam_size: 3,
             patience: -1.0,
         });
+
+        // General knobs
+        full_params.set_n_threads(n_threads);
         full_params.set_language(whisper_params.language.as_deref());
         full_params.set_translate(whisper_params.translate);
         full_params.set_print_special(whisper_params.print_special);
@@ -284,16 +362,19 @@ impl TranscriptionEngine for WhisperEngine {
             full_params.set_initial_prompt(prompt);
         }
 
+        // For lower latency at some quality cost, consider Greedy:
+        // let mut full_params = FullParams::new(SamplingStrategy::Greedy { best_of: 1 });
+
         state.full(full_params, &samples)?;
 
         let num_segments = state.full_n_segments();
-        let mut segments = Vec::new();
+        let mut segments = Vec::with_capacity(num_segments as usize);
         let mut full_text = String::new();
 
         for i in 0..num_segments {
             let segment = state.get_segment(i).ok_or("Failed to get segment")?;
 
-            let segment_text = segment.to_str().unwrap_or("Text extraction failed").to_string();
+            let segment_text = segment.to_str().unwrap_or("").to_string();
             let segment_start = segment.start_timestamp() as f32 / 100.0;
             let segment_end = segment.end_timestamp() as f32 / 100.0;
 
@@ -302,7 +383,9 @@ impl TranscriptionEngine for WhisperEngine {
                 end: segment_end,
                 text: segment_text.clone(),
             });
-            full_text.push_str(&segment_text);
+            if !segment_text.is_empty() {
+                full_text.push_str(&segment_text);
+            }
         }
 
         Ok(TranscriptionResult {
