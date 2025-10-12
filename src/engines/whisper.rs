@@ -16,7 +16,7 @@
 //!
 //! # Examples
 //!
-//! ## Basic Usage
+//! ## Basic Usage (CoreML Enabled by Default)
 //!
 //! ```rust,no_run
 //! use transcribe_rs::{TranscriptionEngine, engines::whisper::WhisperEngine};
@@ -36,7 +36,41 @@
 //! # Ok::<(), Box<dyn std::error::Error>>(())
 //! ```
 //!
-//! ## With Custom Parameters and Initial Prompt
+//! ## CoreML with Flash Attention
+//!
+//! ```rust,no_run
+//! use transcribe_rs::{TranscriptionEngine, engines::whisper::{WhisperEngine, WhisperModelParams}};
+//! use std::path::PathBuf;
+//!
+//! let mut engine = WhisperEngine::new();
+//!
+//! // Load model with CoreML and flash attention for better performance
+//! let params = WhisperModelParams::with_flash_attention();
+//! engine.load_model_with_params(&PathBuf::from("models/whisper-medium-q4_1.bin"), params)?;
+//!
+//! let result = engine.transcribe_file(&PathBuf::from("audio.wav"), None)?;
+//! println!("Transcription with CoreML + Flash Attention: {}", result.text);
+//! # Ok::<(), Box<dyn std::error::Error>>(())
+//! ```
+//!
+//! ## CPU-Only Mode (if needed)
+//!
+//! ```rust,no_run
+//! use transcribe_rs::{TranscriptionEngine, engines::whisper::{WhisperEngine, WhisperModelParams}};
+//! use std::path::PathBuf;
+//!
+//! let mut engine = WhisperEngine::new();
+//!
+//! // Force CPU-only mode (disable CoreML)
+//! let params = WhisperModelParams::new().cpu_only();
+//! engine.load_model_with_params(&PathBuf::from("models/whisper-medium-q4_1.bin"), params)?;
+//!
+//! let result = engine.transcribe_file(&PathBuf::from("audio.wav"), None)?;
+//! println!("Transcription (CPU only): {}", result.text);
+//! # Ok::<(), Box<dyn std::error::Error>>(())
+//! ```
+//!
+//! ## With Custom Parameters
 //!
 //! ```rust,no_run
 //! use transcribe_rs::{TranscriptionEngine, engines::whisper::{WhisperEngine, WhisperInferenceParams}};
@@ -66,45 +100,64 @@ use whisper_rs::{FullParams, SamplingStrategy, WhisperContext, WhisperContextPar
 
 /// Parameters for configuring Whisper model loading.
 ///
-/// Currently, Whisper model loading doesn't require additional parameters
-/// beyond the model file path. This struct exists for API consistency
-/// and future extensibility.
-#[derive(Debug, Clone, Default)]
-pub struct WhisperModelParams {}
+/// By default, CoreML acceleration is enabled on macOS for optimal performance.
+#[derive(Debug, Clone)]
+pub struct WhisperModelParams {
+    pub use_gpu: bool,
+    pub gpu_device: i32,
+    pub flash_attn: bool,
+}
+
+impl WhisperModelParams {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn with_flash_attention() -> Self {
+        Self {
+            use_gpu: true,
+            gpu_device: 0,
+            flash_attn: true,
+        }
+    }
+
+    pub fn gpu_device(mut self, device: i32) -> Self {
+        self.gpu_device = device;
+        self
+    }
+
+    pub fn flash_attn(mut self, enabled: bool) -> Self {
+        self.flash_attn = enabled;
+        self
+    }
+
+    pub fn cpu_only(mut self) -> Self {
+        self.use_gpu = false;
+        self
+    }
+}
+
+impl Default for WhisperModelParams {
+    fn default() -> Self {
+        Self {
+            use_gpu: true,
+            gpu_device: 0,
+            flash_attn: false,
+        }
+    }
+}
 
 /// Parameters for configuring Whisper inference behavior.
-///
-/// These parameters control various aspects of the transcription process,
-/// including language detection, output formatting, and noise suppression.
 #[derive(Debug, Clone)]
 pub struct WhisperInferenceParams {
-    /// Target language for transcription (e.g., "en", "es", "fr").
-    /// If None, Whisper will auto-detect the language.
     pub language: Option<String>,
-
-    /// Whether to translate the transcription to English.
-    /// Only works with multilingual models (not .en models).
     pub translate: bool,
-
-    /// Whether to print special tokens in the output
     pub print_special: bool,
-
-    /// Whether to print progress information during transcription
     pub print_progress: bool,
-
-    /// Whether to print results in real-time as they're generated
     pub print_realtime: bool,
-
-    /// Whether to include timestamp information in the output
     pub print_timestamps: bool,
-
-    /// Whether to suppress blank/empty segments in the output
     pub suppress_blank: bool,
-
-    /// Whether to suppress non-speech tokens (e.g., \[BLANK_AUDIO\])
     pub suppress_non_speech_tokens: bool,
-
-    /// Threshold for detecting silence/no-speech segments (0.0-1.0).
     pub no_speech_thold: f32,
 
     /// Initial prompt to provide context to the model.
@@ -136,20 +189,10 @@ impl Default for WhisperInferenceParams {
 /// This engine uses OpenAI's Whisper model for speech-to-text transcription.
 /// It supports various Whisper model sizes and quantization levels.
 ///
+/// **CoreML acceleration is enabled by default on macOS** for optimal performance.
+///
 /// # Model Requirements
 ///
-/// - **Format**: Single GGML format file (`.bin`)
-/// - **Models**: tiny, base, small, medium, large variants
-/// - **Quantization**: Supports quantized models (e.g., q4_1, q8_0)
-///
-/// # Examples
-///
-/// ```rust,no_run
-/// use transcribe_rs::engines::whisper::WhisperEngine;
-///
-/// let mut engine = WhisperEngine::new();
-/// // Engine is ready to load a model
-/// ```
 pub struct WhisperEngine {
     loaded_model_path: Option<PathBuf>,
     state: Option<whisper_rs::WhisperState>,
@@ -163,19 +206,6 @@ impl Default for WhisperEngine {
 }
 
 impl WhisperEngine {
-    /// Create a new Whisper engine instance.
-    ///
-    /// The engine starts unloaded - you must call `load_model()` before
-    /// performing transcription operations.
-    ///
-    /// # Examples
-    ///
-    /// ```rust
-    /// use transcribe_rs::engines::whisper::WhisperEngine;
-    ///
-    /// let engine = WhisperEngine::new();
-    /// // Engine is ready to load a model
-    /// ```
     pub fn new() -> Self {
         Self {
             loaded_model_path: None,
@@ -198,19 +228,22 @@ impl TranscriptionEngine for WhisperEngine {
     fn load_model_with_params(
         &mut self,
         model_path: &Path,
-        _params: Self::ModelParams,
+        params: Self::ModelParams,
     ) -> Result<(), Box<dyn std::error::Error>> {
-        // Create new context and state following your working pattern
+        let mut context_params = WhisperContextParameters::new();
+        context_params.use_gpu(params.use_gpu);
+        context_params.gpu_device(params.gpu_device);
+        context_params.flash_attn(params.flash_attn);
+
         let context = WhisperContext::new_with_params(
             model_path.to_str().unwrap(),
-            WhisperContextParameters::default(),
+            context_params,
         )?;
 
         let state = context.create_state()?;
 
         self.context = Some(context);
         self.state = Some(state);
-
         self.loaded_model_path = Some(model_path.to_path_buf());
         Ok(())
     }
@@ -244,7 +277,7 @@ impl TranscriptionEngine for WhisperEngine {
         full_params.set_print_realtime(whisper_params.print_realtime);
         full_params.set_print_timestamps(whisper_params.print_timestamps);
         full_params.set_suppress_blank(whisper_params.suppress_blank);
-        full_params.set_suppress_non_speech_tokens(whisper_params.suppress_non_speech_tokens);
+        full_params.set_suppress_nst(whisper_params.suppress_non_speech_tokens);
         full_params.set_no_speech_thold(whisper_params.no_speech_thold);
         
         if let Some(ref prompt) = whisper_params.initial_prompt {
@@ -253,24 +286,23 @@ impl TranscriptionEngine for WhisperEngine {
 
         state.full(full_params, &samples)?;
 
-        let num_segments = state
-            .full_n_segments()
-            .expect("failed to get number of segments");
-
+        let num_segments = state.full_n_segments();
         let mut segments = Vec::new();
         let mut full_text = String::new();
 
         for i in 0..num_segments {
-            let text = state.full_get_segment_text(i)?;
-            let start = state.full_get_segment_t0(i)? as f32 / 100.0;
-            let end = state.full_get_segment_t1(i)? as f32 / 100.0;
+            let segment = state.get_segment(i).ok_or("Failed to get segment")?;
+
+            let segment_text = segment.to_str().unwrap_or("Text extraction failed").to_string();
+            let segment_start = segment.start_timestamp() as f32 / 100.0;
+            let segment_end = segment.end_timestamp() as f32 / 100.0;
 
             segments.push(TranscriptionSegment {
-                start,
-                end,
-                text: text.clone(),
+                start: segment_start,
+                end: segment_end,
+                text: segment_text.clone(),
             });
-            full_text.push_str(&text);
+            full_text.push_str(&segment_text);
         }
 
         Ok(TranscriptionResult {

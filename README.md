@@ -8,7 +8,7 @@ This library was extracted from the [Handy](https://github.com/cjpais/handy) pro
 
 - **Multiple Transcription Engines**: Support for both Whisper and Parakeet models
 - **Cross-platform**: Works on macOS, Windows, and Linux with optimized backends
-- **Hardware Acceleration**: Metal on macOS, Vulkan on Windows/Linux
+- **Hardware Acceleration**: CoreML on macOS, Vulkan on Windows/Linux
 - **Flexible API**: Common interface for different transcription engines
 
 ## Parakeet Performance
