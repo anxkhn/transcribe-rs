@@ -1,3 +1,7 @@
+> **Archived: this fork is no longer maintained.**
+>
+> Upstream [cjpais/transcribe-rs](https://github.com/cjpais/transcribe-rs) (v0.3.12+) now includes `whisper-metal` and `ort-coreml` directly, and upstream [cjpais/Handy](https://github.com/cjpais/Handy) has moved to `transcribe-cpp` with native Apple Silicon Metal GPU acceleration out of the box. Because native upstream updates supersede this fork's CoreML `whisper-rs` patch, this repository is archived.
+
 # transcribe-rs
 
 A Rust library for audio transcription supporting multiple engines including Whisper and Parakeet.
